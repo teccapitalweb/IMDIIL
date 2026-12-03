@@ -10,12 +10,14 @@
   const cookieKey = 'imdiil:privacy:consent:v1';
   const welcomeKey = 'imdiil:guide:welcome:v1';
   const positionKey = 'imdiil:guide:position:v2';
-  const emergency = /(?:incendio|explosion|fuga\s+de\s+(?:gas|quimico|amoniaco)|derrame\s+(?:quimico|grande)|accidente\s+(?:grave|en\s+planta)|persona\s+(?:atrapada|herida|inconsciente)|no\s+respira|quemadura\s+grave|electrocut)/i;
+  const emergency = /\b(riesgo inminente|hay (un |una )?(incendio|explosion|atrapados|heridos|fuga (de gas|quimica|de amoniaco)|derrame quimico)|hay.*persona (atrapada|inconsciente)|no (respira|reacciona)|se electrocuto|se esta incendiando|acaba de explotar)\b/;
+  const conceptual = /^(que (es|son|significa)|definicion|explica|hablame de|curso[s]? de|capacitacion en)\b/;
   const stopwords = new Set(['quiero','curso','cursos','sobre','para','como','algo','una','uno','unos','unas','del','las','los','que','con','por','me','interesa','busco','aprender','capacitacion','tema','pregunta','industrial','industria','ingenieria']);
 
   let messages = [];
   let quickActions = [];
   let waiting = false;
+  let aiRequest = null;
   let motionTimer = 0;
   let ambientTimer = 0;
   let gazeTimer = 0;
@@ -134,7 +136,7 @@
           <button class="syg-icon-btn" type="button" data-action="close" aria-label="Minimizar asistente" title="Minimizar">−</button>
         </span>
       </header>
-      <div class="syg-disclosure">Orientación educativa con cursos reales de IMDIIL. No sustituye la asesoría técnica, legal o de seguridad de tu empresa. No escribas nombres ni datos identificables.</div>
+      <div class="syg-disclosure">Orientación educativa sobre industria y logística. Claude puede procesar tu pregunta. Evita compartir datos personales o de tu planta. <a href="${escapeHtml(config.privacyUrl)}" target="_blank" rel="noopener">Privacidad de la guía</a>.</div>
       <div class="syg-messages" aria-live="polite"></div>
       <div class="syg-quick" aria-label="Opciones rápidas"></div>
       <form class="syg-composer">
@@ -193,10 +195,11 @@
     messageBox.innerHTML = messages.map(message => `<div class="syg-message syg-message--${message.role}">`
         + (message.role === 'assistant' ? `<span class="syg-message__avatar" aria-hidden="true"><img src="${escapeHtml(config.avatarImage || config.bustImage || config.image)}" alt=""></span>` : '')
         + `<div class="syg-message__bubble">`
-        + (message.role === 'assistant' ? `<span class="syg-message__label">Guía IMDIIL</span>` : '')
+        + (message.role === 'assistant' ? `<span class="syg-message__label">${message.ai ? 'IMDIIL · RESPUESTA CON IA' : 'Guía IMDIIL'}</span>` : '')
         + `<span class="syg-message__text">${escapeHtml(String(message.text || '').trim())}</span>`
         + courseCards(message.items)
         + sourceCard(message.source)
+        + (message.club ? `<div class="syg-source"><a href="${escapeHtml(config.catalogUrl)}">Conocer el Club VIP</a></div>` : '')
         + (message.human ? `<div class="syg-source"><span aria-hidden="true">💬</span><span><a href="${escapeHtml(config.whatsappUrl)}" target="_blank" rel="noreferrer">Abrir WhatsApp con un asesor</a>. La conversación no se transfiere automáticamente.</span></div>` : '')
         + `<span class="syg-message__time">${escapeHtml(message.time || '')}</span></div></div>`).join('') + (waiting ? `<div class="syg-message syg-message--assistant"><span class="syg-message__avatar" aria-hidden="true"><img src="${escapeHtml(config.avatarImage || config.image)}" alt=""></span><div class="syg-message__bubble"><span class="syg-message__label">La guía está buscando</span><span class="syg-thinking" aria-label="Preparando respuesta"><i></i><i></i><i></i></span></div></div>` : '');
     requestAnimationFrame(() => { messageBox.scrollTop = messageBox.scrollHeight; });
@@ -394,20 +397,6 @@
     if (value) setMotion('think', 16000);
   }
 
-  function findConcept(value) {
-    const normalized = normalize(value);
-    let best = null;
-    let bestScore = 0;
-    Object.values(knowledge).forEach(concept => {
-      (concept.aliases || []).forEach(alias => {
-        const key = normalize(alias);
-        const score = normalized === key ? 100 : normalized.includes(key) ? 60 + key.length : key.includes(normalized) && normalized.length > 3 ? 30 : 0;
-        if (score > bestScore) { best = concept; bestScore = score; }
-      });
-    });
-    return best;
-  }
-
   function explainConcept(concept) {
     const recommendations = findNamedCourses(concept.courses || [], 3);
     const suffix = recommendations.length ? '\n\nPara llevar este tema a la práctica, te recomiendo estos cursos del Club VIP:' : '';
@@ -420,8 +409,8 @@
     ]);
   }
 
-  function explainMembership() {
-    reply('El Club VIP de IMDIIL reúne el catálogo completo de cursos de ingeniería industrial, logística y normatividad, clases en vivo, materiales, herramientas premium, libros y certificados con folio verificable. Puedes crear una cuenta gratis y después activar la membresía que mejor se adapte a tu ritmo.', { items:config.courses.slice(0, 2) });
+  function explainMembership(text) {
+    reply(text || 'El Club VIP de IMDIIL reúne cursos en línea, clases en vivo, materiales y comunidad. Incluye cinco herramientas: IPER, OEE, ATS, NOM-STPS e indicadores logísticos. Los cursos que otorgan constancia cuentan con folio y QR verificables. Puedes registrarte gratis y probar las primeras clases y el primer material de un curso. Consulta los planes mensual y anual en el Club VIP.', { club:true });
     setQuick([
       { label:'Preparar mi ruta', value:'route', primary:true },
       { label:'Explorar cursos', value:'courses' },
@@ -469,13 +458,42 @@
     ]);
   }
 
-  async function askTopic(value) {
-    const related = rankCourses(value, 3);
-    const text = related.length
-      ? 'Aún no tengo una explicación guardada para ese tema, pero encontré formación relacionada dentro del Club VIP de IMDIIL:'
-      : 'Aún no tengo información sobre ese tema. Puedo mostrarte conceptos frecuentes, buscar cursos por área o ponerte en contacto con un asesor.';
-    reply(text, { items:related });
-    setQuick([{ label:'Ver conceptos', value:'concepts' }, { label:'Buscar cursos', value:'courses' }, { label:'Preparar mi ruta', value:'route', primary:true }, { label:'Hablar con un asesor', value:'human' }]);
+  async function askGuide(value) {
+    const controller = new AbortController();
+    aiRequest = controller;
+    setQuick([]);
+    setWaiting(true);
+    const timeoutId = window.setTimeout(() => controller.abort(), 14000);
+    let body;
+    try {
+      const response = await fetch(`${config.apiBase}/api/assistant/chat`, {
+        method:'POST', headers:{ 'Content-Type':'application/json' },
+        body:JSON.stringify({ question:value }), signal:controller.signal
+      });
+      body = await response.json();
+    } catch (_) { body = null; }
+    finally { window.clearTimeout(timeoutId); }
+
+    if (aiRequest !== controller) return;
+    aiRequest = null;
+    if (typeof body?.answer === 'string' && body.answer.trim()) {
+      if (body.category === 'membership') { explainMembership(body.answer); return; }
+      const educational = body.category === 'education';
+      reply(body.answer, { ai:body.ai === true, items:educational ? rankCourses(value, 3) : [], club:body.category === 'institutional' });
+      if (body.category === 'urgent') setQuick([]);
+      else setQuick([{ label:'Hacer otra pregunta', value:'question' }, { label:'Buscar cursos', value:'courses' }, { label:'Volver al menú', value:'home' }]);
+      return;
+    }
+
+    const normalized = normalize(value);
+    const limited = body?.code === 'daily_limit' || body?.code === 'connection_limit';
+    addMessage('assistant', limited ? 'El cupo de IA se renueva a medianoche, hora de Ciudad de México.' : 'La guía con IA no está disponible en este momento.');
+    if (/\b(imdiil|membresia|club vip)\b/.test(normalized)) { explainMembership(); return; }
+    const topic = normalized.replace(/^(que (es|son|significa)|explicame|definicion de)\s+/, '').replace(/^(el|la|los|las|un|una)\s+/, '');
+    const concept = Object.values(knowledge).find(item => item.aliases?.some(alias => normalize(alias) === topic));
+    if (concept) { explainConcept(concept); return; }
+    reply('Puedo mostrarte conceptos de ingeniería industrial y cursos de IMDIIL.');
+    setQuick([{ label:'Ver conceptos', value:'concepts' }, { label:'Buscar cursos', value:'courses' }, { label:'Hablar con un asesor', value:'human' }]);
   }
 
   async function handleInput(rawValue) {
@@ -485,20 +503,16 @@
     input.value = '';
     const normalized = normalize(value);
 
-    if (emergency.test(value)) {
-      reply('Esto puede ser una emergencia. Llama ahora al 911, avisa a la brigada o al responsable de seguridad de tu planta y sigue su plan de emergencia. No retrases la atención por continuar este chat y actúa solo dentro de tu capacitación.');
-      setQuick([{ label:'Hablar con un asesor de cursos', value:'human' }, { label:'Volver al menú', value:'home' }]);
+    if (emergency.test(normalized) && !conceptual.test(normalized)) {
+      reply('Aléjate del área de riesgo y avisa a la brigada o al responsable de seguridad de tu planta. Si hay personas en peligro, llama al 911 en México o al servicio local de emergencias.');
+      setQuick([]);
       return;
     }
 
-    if (/ruta|recomienda.*curso|que curso|por donde empiezo/.test(normalized)) { openRoute('welcome'); return; }
-    if (/membresia|club vip|precio|suscripcion|que incluye/.test(normalized)) { explainMembership(); return; }
-    if (/asesor|persona|whatsapp|contacto/.test(normalized)) { offerHuman(); return; }
-    if (/catalogo|buscar curso|cursos de|curso sobre/.test(normalized)) { searchCourses(value); return; }
-
-    const concept = findConcept(value);
-    if (concept) { explainConcept(concept); return; }
-    await askTopic(value);
+    if (/^(ruta|mi ruta|por donde empiezo)$|\b(preparar mi ruta|que curso me recomiendas)\b/.test(normalized)) { openRoute('welcome'); return; }
+    if (/^(asesor|whatsapp|contacto)$|\b(hablar con un asesor|contactar a imdiil)\b/.test(normalized)) { offerHuman(); return; }
+    if (/^(catalogo|buscar cursos?)$/.test(normalized)) { showCourseTopics(); return; }
+    await askGuide(value);
   }
 
   function offerHuman() {
@@ -507,9 +521,11 @@
   }
 
   function resetConversation() {
+    aiRequest?.abort();
+    aiRequest = null;
     messages = [{ role:'assistant', text:'¡Hola! Soy la guía virtual de IMDIIL. Puedo explicarte temas de ingeniería industrial, recomendar cursos reales o preparar una ruta personalizada. ¿Qué te gustaría hacer?', time:timeLabel() }];
     saveSession();
-    renderMessages();
+    setWaiting(false);
     homeActions();
     setMotion('wave');
   }
@@ -809,7 +825,7 @@
     const notice = document.createElement('aside');
     notice.className = 'syg-cookie';
     notice.setAttribute('aria-label', 'Aviso de privacidad y almacenamiento local');
-    notice.innerHTML = `<div><strong>Tu privacidad importa</strong><p>Usamos cookies y almacenamiento necesario para recordar tus preferencias, además de medición anónima para mejorar el sitio. ${config.privacyUrl ? `Consulta nuestro <a href="${escapeHtml(config.privacyUrl)}">Aviso de Privacidad</a>.` : ''}</p></div><button type="button">Acepto</button>`;
+    notice.innerHTML = `<div><strong>Tu privacidad importa</strong><p>Usamos cookies y almacenamiento necesario para recordar tus preferencias, además de medición anónima para mejorar el sitio. ${config.privacyUrl ? `<a href="${escapeHtml(config.privacyUrl)}">Privacidad de la guía virtual</a>.` : ''}</p></div><button type="button">Acepto</button>`;
     document.body.appendChild(notice);
     document.body.classList.add('syg-cookie-open');
     notice.querySelector('button').addEventListener('click', () => {
